@@ -1,5 +1,7 @@
 # Suyori Torznab Indexer Plugin
 
+> **Status:** Pre-alpha plugin — paused pending Milestone 1. Verified against loopback mocks only; `?t=caps` parameter enforcement, API key scrubbing from `payload_uri`, enclosure magnet extraction, and HTTP 429 handling are tracked for post-Milestone 1. See [issue #1](https://github.com/suyori-project/plugin-indexer-torznab/issues/1) and the [Suyori Roadmap](https://github.com/orgs/suyori-project/projects/1).
+
 Generic Torznab XML indexer plugin for [Suyori](https://github.com/suyori-project), licensed under `AGPL-3.0-or-later`.
 
 `suyori-plugin-indexer-torznab` translates Suyori's `PluginService` and `IndexerPluginService` ConnectRPC contracts into standard ID-first Torznab XML queries (`t=caps`, `t=tvsearch`, `t=movie`, `t=search`), parses RSS 2.0 items with `<torznab:attr>` metadata, and downloads same-origin `.torrent` release payloads.
