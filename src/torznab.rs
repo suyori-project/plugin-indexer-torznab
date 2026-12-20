@@ -1,361 +1,92 @@
+use roxmltree::Node;
 use std::collections::HashMap;
-
-use roxmltree::{Document, Node};
 use suyori_contracts::buffa::{EnumValue, MessageField};
 use suyori_contracts::buffa_types::google::protobuf::Timestamp;
 use suyori_contracts::connectrpc::ConnectError;
-use suyori_contracts::suyori::common::v1::{CanonicalRef, EpisodeRef, MediaDomain};
 use suyori_contracts::suyori::plugin::v1::{ReleaseCandidate, ReleaseProtocol};
 use time::OffsetDateTime;
 use time::format_description::well_known::{Rfc2822, Rfc3339};
 use url::Url;
 
-/// Maximum number of same-origin redirects followed during `.torrent` payload download.
-pub(crate) const MAX_REDIRECT_HOPS: usize = 3;
+use crate::{download::payload_url, magnet::Topic, request::document};
 
-/// Supported ID-first external identifiers for Torznab queries.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(crate) struct TorznabExternalIds {
-    pub anidb: Option<String>,
-    pub tvdb: Option<String>,
-    pub tmdb: Option<String>,
-    pub imdb: Option<String>,
+pub(super) struct Page {
+    pub(super) candidates: Vec<ReleaseCandidate>,
+    pub(super) count: u32,
+    pub(super) total: Option<u32>,
+    pub(super) offset: Option<u32>,
 }
 
-impl TorznabExternalIds {
-    /// Extract highest-confidence supported IDs from `CanonicalRef.external_ids`.
-    pub(crate) fn from_canonical_ref(media: &CanonicalRef) -> Self {
-        let mut anidb: Option<(f32, String)> = None;
-        let mut tvdb: Option<(f32, String)> = None;
-        let mut tmdb: Option<(f32, String)> = None;
-        let mut imdb: Option<(f32, String)> = None;
-
-        for ext in &media.external_ids {
-            let provider = ext.provider.trim().to_ascii_lowercase();
-            let raw = ext.value.trim();
-            if raw.is_empty() || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
-                continue;
-            }
-            match provider.as_str() {
-                "anidb" | "anidbid" | "anidb_id" => {
-                    if let Some(norm) = normalize_numeric_id(raw) {
-                        replace_if_higher_confidence(&mut anidb, ext.confidence, norm);
-                    }
-                }
-                "tvdb" | "tvdbid" | "tvdb_id" => {
-                    if let Some(norm) = normalize_numeric_id(raw) {
-                        replace_if_higher_confidence(&mut tvdb, ext.confidence, norm);
-                    }
-                }
-                "tmdb" | "tmdbid" | "tmdb_id" => {
-                    if let Some(norm) = normalize_numeric_id(raw) {
-                        replace_if_higher_confidence(&mut tmdb, ext.confidence, norm);
-                    }
-                }
-                "imdb" | "imdbid" | "imdb_id" => {
-                    if let Some(norm) = normalize_imdb_digits(raw) {
-                        replace_if_higher_confidence(&mut imdb, ext.confidence, norm);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        Self {
-            anidb: anidb.map(|(_, v)| v),
-            tvdb: tvdb.map(|(_, v)| v),
-            tmdb: tmdb.map(|(_, v)| v),
-            imdb: imdb.map(|(_, v)| v),
-        }
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.anidb.is_none() && self.tvdb.is_none() && self.tmdb.is_none() && self.imdb.is_none()
-    }
-}
-
-fn replace_if_higher_confidence(slot: &mut Option<(f32, String)>, confidence: f32, value: String) {
-    let replace = match slot {
-        None => true,
-        Some((existing, _)) => confidence > *existing,
-    };
-    if replace {
-        *slot = Some((confidence, value));
-    }
-}
-
-fn normalize_numeric_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    Some(trimmed.to_owned())
-}
-
-fn normalize_imdb_digits(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    let digits = trimmed
-        .strip_prefix("tt")
-        .or_else(|| trimmed.strip_prefix("TT"))
-        .unwrap_or(trimmed);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    Some(digits.to_owned())
-}
-
-/// Validate and normalize a Torznab XML endpoint URL.
-pub(crate) fn normalize_endpoint_url(raw: &str) -> Result<Url, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("endpoint must not be empty".into());
-    }
-    let mut parsed = Url::parse(trimmed).map_err(|err| format!("invalid endpoint URL: {err}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(format!(
-            "endpoint scheme `{}` is not supported (expected http or https)",
-            parsed.scheme()
-        ));
-    }
-    if parsed.host_str().is_none() {
-        return Err("endpoint URL must include a host".into());
-    }
-    parsed.set_fragment(None);
-    Ok(parsed)
-}
-
-/// Format an `egress_hosts_hint` entry (`host` or `host:port`) from a parsed endpoint URL.
-pub(crate) fn egress_host_hint(url: &Url) -> Option<String> {
-    let host = url.host_str()?;
-    match url.port() {
-        Some(port) => Some(format!("{host}:{port}")),
-        None => Some(host.to_owned()),
-    }
-}
-
-/// Extract optional `(season, episode)` filters from an `EpisodeRef`.
-pub(crate) fn extract_episode_filter(episode: Option<&EpisodeRef>) -> (Option<u32>, Option<u32>) {
-    let Some(ep) = episode else {
-        return (None, None);
-    };
-    let ep_num = if ep.episode_number > 0 {
-        Some(ep.episode_number)
-    } else {
-        ep.absolute_number.filter(|&n| n > 0)
-    };
-    (ep.season_number, ep_num)
-}
-
-/// Select the Torznab `t=` query function for a canonical domain and ID set.
-pub(crate) fn search_mode_for_domain(
-    domain: MediaDomain,
-    ids: &TorznabExternalIds,
-    has_episode: bool,
-) -> &'static str {
-    match domain {
-        MediaDomain::MEDIA_DOMAIN_MOVIE => "movie",
-        MediaDomain::MEDIA_DOMAIN_SHOW => "tvsearch",
-        MediaDomain::MEDIA_DOMAIN_ANIME => {
-            if has_episode || ids.anidb.is_some() || ids.tvdb.is_some() {
-                "tvsearch"
-            } else {
-                "search"
-            }
-        }
-        MediaDomain::MEDIA_DOMAIN_UNSPECIFIED => "search",
-    }
-}
-
-/// Build the Torznab `?t=caps&apikey=...` health/capabilities URL.
-pub(crate) fn build_caps_url(endpoint: &Url, api_key: &str) -> Url {
-    let mut url = endpoint.clone();
-    {
-        let mut pairs = url.query_pairs_mut();
-        pairs.append_pair("t", "caps");
-        pairs.append_pair("apikey", api_key);
-    }
-    url
-}
-
-/// Build a strictly ID-first Torznab search URL (`?t=tvsearch|movie|search&apikey=...`).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_search_url(
-    endpoint: &Url,
-    api_key: &str,
-    mode: &str,
-    ids: &TorznabExternalIds,
-    season: Option<u32>,
-    episode: Option<u32>,
-    categories: &[u32],
-    limit: u32,
-) -> Url {
-    let mut url = endpoint.clone();
-    {
-        let mut pairs = url.query_pairs_mut();
-        pairs.append_pair("t", mode);
-        pairs.append_pair("apikey", api_key);
-        pairs.append_pair("extended", "1");
-        if let Some(anidb) = &ids.anidb {
-            pairs.append_pair("anidb", anidb);
-        }
-        if let Some(tvdb) = &ids.tvdb {
-            pairs.append_pair("tvdbid", tvdb);
-        }
-        if let Some(tmdb) = &ids.tmdb {
-            pairs.append_pair("tmdbid", tmdb);
-        }
-        if let Some(imdb) = &ids.imdb {
-            pairs.append_pair("imdbid", imdb);
-        }
-        if let Some(s) = season {
-            pairs.append_pair("season", &s.to_string());
-        }
-        if let Some(ep) = episode {
-            pairs.append_pair("ep", &ep.to_string());
-        }
-        if !categories.is_empty() {
-            let joined: Vec<String> = categories.iter().map(u32::to_string).collect();
-            pairs.append_pair("cat", &joined.join(","));
-        }
-        if limit > 0 {
-            pairs.append_pair("limit", &limit.to_string());
-        }
-    }
-    url
-}
-
-/// Structured error returned inside a Torznab XML `<error code="..." description="..."/>` body.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TorznabApiError {
-    pub code: String,
-    pub description: String,
-}
-
-impl TorznabApiError {
-    pub(crate) fn is_auth_error(&self) -> bool {
-        matches!(self.code.trim(), "100" | "101" | "102" | "103" | "104")
-    }
-
-    pub(crate) fn to_connect_error(&self) -> ConnectError {
-        let code_num: u32 = self.code.trim().parse().unwrap_or(0);
-        let msg = format!(
-            "Torznab indexer error {}: {}",
-            self.code.trim(),
-            self.description.trim()
-        );
-        match code_num {
-            100..=199 => ConnectError::unauthenticated(msg),
-            200..=299 => ConnectError::invalid_argument(msg),
-            300..=399 => ConnectError::not_found(msg),
-            400..=499 => ConnectError::resource_exhausted(msg),
-            _ => ConnectError::unavailable(msg),
-        }
-    }
-}
-
-/// Errors encountered while parsing Torznab XML responses.
-#[derive(Debug)]
-pub(crate) enum XmlParseError {
-    Api(TorznabApiError),
-    Malformed(String),
-}
-
-/// Summary parsed from a Torznab `?t=caps` XML response.
-#[derive(Debug, Default)]
-pub(crate) struct CapsSummary {
-    pub server_title: Option<String>,
-}
-
-/// Parse a Torznab `?t=caps` XML response.
-pub(crate) fn parse_caps_xml(xml: &str) -> Result<CapsSummary, XmlParseError> {
-    let doc = Document::parse(xml).map_err(|err| XmlParseError::Malformed(err.to_string()))?;
-    let root = doc.root_element();
-    if let Some(api_err) = parse_error_element(root) {
-        return Err(XmlParseError::Api(api_err));
-    }
-    if root.tag_name().name() != "caps" {
-        return Err(XmlParseError::Malformed(format!(
-            "unexpected root XML element `<{}>` (expected `<caps>`)",
-            root.tag_name().name()
-        )));
-    }
-    let server_title = root
-        .children()
-        .find(|n| n.is_element() && n.tag_name().name() == "server")
-        .and_then(|n| n.attribute("title"))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-
-    Ok(CapsSummary { server_title })
-}
-
-/// Parse a Torznab RSS 2.0 XML response containing `<item>` and `<torznab:attr>` elements.
-pub(crate) fn parse_search_xml(
+pub(super) fn parse_search_xml(
     xml: &str,
-    fallback_indexer_name: &str,
-) -> Result<Vec<ReleaseCandidate>, XmlParseError> {
-    let doc = Document::parse(xml).map_err(|err| XmlParseError::Malformed(err.to_string()))?;
+    base: &Url,
+    fallback: &str,
+    key: &str,
+) -> Result<Page, ConnectError> {
+    let doc = document(xml)?;
     let root = doc.root_element();
-    if let Some(api_err) = parse_error_element(root) {
-        return Err(XmlParseError::Api(api_err));
+    if root.tag_name().name() != "rss" {
+        return Err(ConnectError::unavailable("expected RSS response"));
     }
-
     let channel = root
         .children()
         .find(|n| n.is_element() && n.tag_name().name() == "channel")
-        .ok_or_else(|| XmlParseError::Malformed("RSS feed missing `<channel>` element".into()))?;
-
-    let channel_title = child_text(channel, "title")
+        .ok_or_else(|| ConnectError::unavailable("missing RSS channel"))?;
+    let name = child_text(channel, "title")
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| fallback_indexer_name.to_owned());
-
-    let mut candidates = Vec::new();
-    for (idx, item) in channel
+        .unwrap_or_else(|| fallback.to_owned());
+    let metadata = channel
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "response");
+    let number = |attr| {
+        metadata
+            .and_then(|n| n.attribute(attr))
+            .and_then(|s| s.parse().ok())
+    };
+    let mut page = Page {
+        candidates: vec![],
+        count: 0,
+        total: number("total"),
+        offset: number("offset"),
+    };
+    for item in channel
         .children()
         .filter(|n| n.is_element() && n.tag_name().name() == "item")
-        .enumerate()
     {
-        if let Some(cand) = parse_item_node(item, &channel_title, idx) {
-            candidates.push(cand);
+        page.count += 1;
+        if let Some(release) = parse_item_node(item, &name, base, key) {
+            page.candidates.push(release);
         }
     }
-
-    Ok(candidates)
+    Ok(page)
 }
 
-/// Detect whether raw bytes represent a Torznab `<error .../>` XML document.
-pub(crate) fn detect_xml_error_payload(bytes: &[u8]) -> Option<TorznabApiError> {
-    let trimmed = trim_ascii_start(bytes);
-    if !trimmed.starts_with(b"<?xml") && !trimmed.starts_with(b"<error") {
+fn safe_guid(raw: String) -> Option<String> {
+    if raw.is_empty() || raw.chars().any(char::is_control) {
         return None;
     }
-    let text = std::str::from_utf8(bytes).ok()?;
-    let doc = Document::parse(text).ok()?;
-    parse_error_element(doc.root_element())
-}
-
-fn parse_error_element(root: Node<'_, '_>) -> Option<TorznabApiError> {
-    if root.tag_name().name() != "error" {
-        return None;
+    if let Ok(mut url) = Url::parse(&raw) {
+        if !matches!(url.scheme(), "https" | "http")
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return None;
+        }
+        url.set_query(None);
+        url.set_fragment(None);
+        return Some(url.into());
     }
-    let code = root.attribute("code").unwrap_or("900").trim().to_owned();
-    let description = root
-        .attribute("description")
-        .or_else(|| root.text())
-        .unwrap_or("unknown Torznab error")
-        .trim()
-        .to_owned();
-    Some(TorznabApiError { code, description })
+    (!raw.contains(['?', '#', '&', '='])).then_some(raw)
 }
 
 fn parse_item_node(
     item: Node<'_, '_>,
     indexer_name: &str,
-    index: usize,
+    base: &Url,
+    key: &str,
 ) -> Option<ReleaseCandidate> {
     let title = child_text(item, "title").unwrap_or_default();
-    let guid = child_text(item, "guid").filter(|s| !s.is_empty());
+    let guid = child_text(item, "guid").and_then(safe_guid);
     let link = child_text(item, "link").filter(|s| !s.is_empty());
     let pub_date = child_text(item, "pubDate").filter(|s| !s.is_empty());
     let size_elem = child_text(item, "size").and_then(|s| s.parse::<u64>().ok());
@@ -436,27 +167,63 @@ fn parse_item_node(
                     }
                 }
             }
-            other => {
+            other @ ("files"
+            | "downloadvolumefactor"
+            | "uploadvolumefactor"
+            | "minimumratio"
+            | "minimumseedtime"
+            | "imdbid"
+            | "tmdbid"
+            | "tvdbid"
+            | "anidb"
+            | "year"
+            | "season"
+            | "episode"
+            | "freeleech"
+            | "genre"
+            | "resolution"
+            | "source"
+            | "codec"
+            | "group")
+                if !val.contains(['?', '&', '=']) =>
+            {
                 attributes.insert(format!("torznab.{other}"), val.to_owned());
             }
+            _ => {}
         }
     }
 
-    let final_info_hash = info_hash
-        .or_else(|| magnet_url.as_deref().and_then(extract_btih_from_magnet))
+    let topic = info_hash.as_deref().and_then(Topic::from_hash).or_else(|| {
+        [
+            magnet_url.as_deref(),
+            enclosure_url.as_deref(),
+            link.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(Topic::from_uri)
+    });
+    let final_info_hash = topic
+        .as_ref()
+        .map(|topic| topic.hash().to_owned())
         .unwrap_or_default();
-
-    let http_payload_uri = enclosure_url.or(link);
-    let payload_uri = http_payload_uri.clone().or_else(|| magnet_url.clone())?;
-
+    let http_payload_uri = [
+        enclosure_url.as_deref(),
+        link.as_deref(),
+        magnet_url.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|url| payload_url(base, url).ok())
+    .map(String::from);
+    let payload_uri = http_payload_uri.or_else(|| topic.as_ref().map(Topic::uri))?;
     if title.is_empty() && final_info_hash.is_empty() {
         return None;
     }
-
-    if let Some(magnet) = magnet_url
-        && http_payload_uri.is_some()
+    if let Some(topic) = topic
+        && !payload_uri.starts_with("magnet:")
     {
-        attributes.insert("torznab.magneturl".to_owned(), magnet);
+        attributes.insert("torznab.magneturl".to_owned(), topic.uri());
     }
     if let Some(g) = &guid {
         attributes.insert("torznab.guid".to_owned(), g.clone());
@@ -478,8 +245,18 @@ fn parse_item_node(
 
     let candidate_id = guid
         .or_else(|| (!final_info_hash.is_empty()).then(|| final_info_hash.clone()))
-        .unwrap_or_else(|| format!("torznab:{index}"));
+        .unwrap_or_else(|| format!("torznab:{title}"));
 
+    if [&candidate_id, &title, &payload_uri]
+        .into_iter()
+        .chain(languages.iter())
+        .chain(attributes.values())
+        .map(String::as_str)
+        .chain([indexer_name])
+        .any(|s| s.contains(key) || s.to_ascii_lowercase().contains("apikey="))
+    {
+        return None;
+    }
     Some(ReleaseCandidate {
         candidate_id,
         title,
@@ -506,26 +283,6 @@ fn child_text(node: Node<'_, '_>, tag: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Extract a BitTorrent infohash (`xt=urn:btih:...`) from a `magnet:` URI.
-pub(crate) fn extract_btih_from_magnet(uri: &str) -> Option<String> {
-    let parsed = Url::parse(uri).ok()?;
-    if parsed.scheme() != "magnet" {
-        return None;
-    }
-    for (k, v) in parsed.query_pairs() {
-        if k.eq_ignore_ascii_case("xt") {
-            let lower = v.to_ascii_lowercase();
-            if let Some(hash) = lower.strip_prefix("urn:btih:") {
-                let clean = hash.trim();
-                if !clean.is_empty() {
-                    return Some(clean.to_owned());
-                }
-            }
-        }
-    }
-    None
-}
-
 /// Parse RSS 2.0 `<pubDate>` (RFC 2822, with RFC 3339 fallback) into a Protobuf `Timestamp`.
 pub(crate) fn parse_rss_timestamp(raw: &str) -> Option<Timestamp> {
     let trimmed = raw.trim();
@@ -542,140 +299,6 @@ pub(crate) fn parse_rss_timestamp(raw: &str) -> Option<Timestamp> {
         nanos: i32::try_from(dt.nanosecond()).unwrap_or(0),
         ..Default::default()
     })
-}
-
-/// Validate that a payload URL is HTTP/HTTPS and strictly same-origin with `endpoint`.
-pub(crate) fn validate_same_origin_url(endpoint: &Url, raw_uri: &str) -> Result<Url, ConnectError> {
-    let trimmed = raw_uri.trim();
-    if trimmed.is_empty() {
-        return Err(ConnectError::invalid_argument(
-            "payload_uri must not be empty",
-        ));
-    }
-    if trimmed.to_ascii_lowercase().starts_with("magnet:") {
-        return Err(ConnectError::invalid_argument(
-            "magnet URIs cannot be fetched as .torrent payload files",
-        ));
-    }
-
-    let resolved = if trimmed.starts_with('/') {
-        endpoint
-            .join(trimmed)
-            .map_err(|_| ConnectError::invalid_argument("invalid relative payload_uri"))?
-    } else {
-        Url::parse(trimmed)
-            .map_err(|_| ConnectError::invalid_argument("invalid payload_uri URL"))?
-    };
-
-    if !matches!(resolved.scheme(), "http" | "https") {
-        return Err(ConnectError::invalid_argument(format!(
-            "unsupported payload_uri scheme `{}`",
-            resolved.scheme()
-        )));
-    }
-    if !is_same_origin(endpoint, &resolved) {
-        return Err(ConnectError::permission_denied(
-            "payload_uri origin does not match configured Torznab endpoint",
-        ));
-    }
-
-    Ok(resolved)
-}
-
-/// Check whether two URLs share identical scheme, host, and effective port.
-pub(crate) fn is_same_origin(expected: &Url, candidate: &Url) -> bool {
-    expected.scheme() == candidate.scheme()
-        && expected.host() == candidate.host()
-        && expected.port_or_known_default() == candidate.port_or_known_default()
-}
-
-/// Append `apikey` query parameter to a download URL if not already present.
-pub(crate) fn attach_apikey_query_if_missing(url: &Url, api_key: &str) -> Url {
-    let has_apikey = url
-        .query_pairs()
-        .any(|(k, _)| k.eq_ignore_ascii_case("apikey"));
-    if has_apikey {
-        return url.clone();
-    }
-    let mut updated = url.clone();
-    updated.query_pairs_mut().append_pair("apikey", api_key);
-    updated
-}
-
-/// Determine canonical content type and safe filename for a downloaded `.torrent` file.
-pub(crate) fn detect_torrent_metadata(
-    content_type_header: Option<&str>,
-    content_disposition: Option<&str>,
-    final_url: &Url,
-    candidate_id: &str,
-) -> (String, String) {
-    let content_type = content_type_header
-        .and_then(|raw| raw.split(';').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "application/octet-stream")
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_else(|| "application/x-bittorrent".to_owned());
-
-    let filename = content_disposition
-        .and_then(parse_content_disposition_filename)
-        .or_else(|| {
-            final_url
-                .path_segments()
-                .and_then(|mut segs| segs.next_back())
-                .map(sanitize_filename)
-                .filter(|s| s.ends_with(".torrent"))
-        })
-        .unwrap_or_else(|| {
-            let base = sanitize_filename(candidate_id);
-            let stem = if base.is_empty() { "release" } else { &base };
-            if stem.ends_with(".torrent") {
-                stem.to_owned()
-            } else {
-                format!("{stem}.torrent")
-            }
-        });
-
-    (content_type, filename)
-}
-
-fn trim_ascii_start(bytes: &[u8]) -> &[u8] {
-    let idx = bytes
-        .iter()
-        .position(|b| !b.is_ascii_whitespace())
-        .unwrap_or(bytes.len());
-    &bytes[idx..]
-}
-
-fn parse_content_disposition_filename(header: &str) -> Option<String> {
-    for part in header.split(';').skip(1) {
-        let trimmed = part.trim();
-        if trimmed.to_ascii_lowercase().starts_with("filename=") {
-            let value = trimmed
-                .get(9..)
-                .unwrap_or_default()
-                .trim()
-                .trim_matches('"');
-            let clean = sanitize_filename(value);
-            if !clean.is_empty() {
-                return Some(clean);
-            }
-        }
-    }
-    None
-}
-
-fn sanitize_filename(raw: &str) -> String {
-    let last_segment = raw.rsplit(['/', '\\']).next().unwrap_or_default().trim();
-    last_segment
-        .chars()
-        .filter(|c| !c.is_control() && *c != '/' && *c != '\\' && *c != '\0')
-        .take(180)
-        .collect()
-}
-
-/// Format a `reqwest::Error` with URL and query parameters stripped to avoid secret leakage.
-pub(crate) fn format_http_error(err: reqwest::Error) -> String {
-    err.without_url().to_string()
 }
 
 #[cfg(test)]
@@ -704,7 +327,10 @@ mod tests {
   </channel>
 </rss>"#;
 
-        let items = parse_search_xml(xml, "fallback").expect("parse XML");
+        let base = Url::parse("http://indexer.example.invalid/api").expect("base");
+        let items = parse_search_xml(xml, &base, "fallback", "redacted")
+            .expect("parse XML")
+            .candidates;
         assert_eq!(items.len(), 1);
         let item = &items[0];
         assert_eq!(item.candidate_id, "tor-item-1");
@@ -715,5 +341,51 @@ mod tests {
         assert_eq!(item.grabs, Some(150));
         assert_eq!(item.info_hash, "abcdef0123456789abcdef0123456789abcdef01");
         assert!(item.published_at.is_set());
+    }
+
+    #[test]
+    fn live_release_scrubs_both_link_and_enclosure() {
+        let base = Url::parse("http://prowlarr.example.invalid:9696/1/api").expect("base");
+        let page = parse_search_xml(
+            include_str!("../tests/fixtures/torznab-tvsearch.xml"),
+            &base,
+            "fallback",
+            "REDACTED",
+        )
+        .expect("live response");
+        let release = &page.candidates[0];
+        assert_eq!(release.seeders, Some(14));
+        assert_eq!(release.leechers, Some(2));
+        assert_eq!(release.attributes["torznab.categories"], "5040,105040");
+        assert!(
+            release
+                .payload_uri
+                .contains("/1/download?link=opaque&file=")
+        );
+        assert!(!format!("{release:?}").contains("REDACTED"));
+    }
+    #[test]
+    fn picks_up_topics_in_links_enclosures_and_attributes() {
+        let base = Url::parse("https://example.invalid/api").expect("base");
+        let uri = "magnet:?xt=urn:btih:AERUKZ4JVPG66AJDIVTYTK6N54ASGRLH&amp;tr=https://example.invalid/REDACTED";
+        for element in [
+            format!("<link>{uri}</link>"),
+            format!(r#"<enclosure url="{uri}"/>"#),
+            format!(r#"<attr name="magneturl" value="{uri}"/>"#),
+        ] {
+            let xml = format!(
+                "<rss><channel><item><title>Example</title>{element}</item></channel></rss>"
+            );
+            let page = parse_search_xml(&xml, &base, "fallback", "REDACTED").expect("magnet");
+            let release = &page.candidates[0];
+            assert_eq!(
+                release.info_hash,
+                "0123456789abcdef0123456789abcdef01234567"
+            );
+            assert_eq!(
+                release.payload_uri,
+                format!("magnet:?xt=urn:btih:{}", release.info_hash)
+            );
+        }
     }
 }

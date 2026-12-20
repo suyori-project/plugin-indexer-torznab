@@ -317,6 +317,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "data-encoding"
+version = "2.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
+
+[[package]]
 name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1410,7 +1416,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "suyori-contracts"
 version = "0.1.0"
-source = "git+https://github.com/suyori-project/sdk-rust?rev=706f8c5fb770a03749eb78b8d5dd9d7991fd05d8#706f8c5fb770a03749eb78b8d5dd9d7991fd05d8"
+source = "git+https://github.com/suyori-project/sdk-rust?rev=49a653e6f122072f9696fdc435bbb627a40523fa#49a653e6f122072f9696fdc435bbb627a40523fa"
 dependencies = [
  "buffa",
  "buffa-types",
@@ -1423,7 +1429,9 @@ dependencies = [
 name = "suyori-plugin-indexer-torznab"
 version = "0.1.0"
 dependencies = [
+ "data-encoding",
  "http",
+ "httpdate",
  "reqwest",
  "roxmltree",
  "suyori-contracts",
@@ -1439,7 +1447,7 @@ dependencies = [
 [[package]]
 name = "suyori-plugin-sdk"
 version = "0.1.0"
-source = "git+https://github.com/suyori-project/sdk-rust?rev=706f8c5fb770a03749eb78b8d5dd9d7991fd05d8#706f8c5fb770a03749eb78b8d5dd9d7991fd05d8"
+source = "git+https://github.com/suyori-project/sdk-rust?rev=49a653e6f122072f9696fdc435bbb627a40523fa#49a653e6f122072f9696fdc435bbb627a40523fa"
 dependencies = [
  "axum",
  "buffa",
