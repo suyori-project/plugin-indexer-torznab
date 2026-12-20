@@ -6,7 +6,7 @@ Generic Torznab XML indexer plugin for [Suyori](https://github.com/suyori-projec
 
 The plugin reads [Torznab capabilities](https://torznab.github.io/spec-1.3-draft/torznab/index.html) before each search and uses only advertised query methods and ID parameters. If the indexer accepts no matching ID, a resolved canonical reference and title can enable a text query. The plugin checks the returned titles and requested episode or season locally.
 
-Downloads stay on the configured origin. A candidate can carry a scrubbed HTTP link for a torrent or a magnet with only a validated exact topic. Fetching a magnet returns one URI in `text/uri-list`. HTTP 429 and XML allowance errors 500 and 501 pause upstream requests for the retry interval, defaulting to 60 seconds.
+Downloads stay on the configured origin. The plugin sends the mounted key only to the API and its adjacent download proxy. Static `.torrent` requests carry no key or query parameters and cannot redirect back to a credentialed endpoint. A candidate can carry a scrubbed HTTP link for a torrent or a magnet with only a validated exact topic. Fetching a magnet returns one URI in `text/uri-list`. HTTP 429 and XML allowance errors 500 and 501 pause upstream requests for the retry interval, defaulting to 60 seconds.
 
 ## Configuration
 

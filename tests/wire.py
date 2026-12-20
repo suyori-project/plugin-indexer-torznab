@@ -18,7 +18,7 @@ CAPS = (FIXTURES / "torznab-caps.xml").read_text()
 GOLDEN = (
     (FIXTURES / "torznab-tvsearch.xml")
     .read_text()
-    .replace("http://prowlarr.example.invalid:9696", BASE)
+    .replace("http://prowlarr.example.invalid:9696", BASE + "/gateway")
     .replace("REDACTED", KEY)
 )
 ITEM = GOLDEN[GOLDEN.index("<item>") : GOLDEN.index("</item>") + 7]
@@ -47,6 +47,24 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         url = urlsplit(self.path)
+        if url.path.startswith("/files/"):
+            if (
+                url.query
+                or self.headers.get("X-Api-Key")
+                or self.server.server_port != 9696
+            ):
+                self.invalid.append("static file received credentials or a query")
+                self.reply(401)
+            elif url.path == "/files/release.torrent":
+                self.reply(200, TORRENT)
+            elif url.path == "/files/return.torrent":
+                self.reply(302, Location="/gateway/1/download?link=opaque")
+            elif url.path == "/files/invalid.torrent":
+                self.reply(200, b"<html>Login</html>")
+            else:
+                self.invalid.append("unexpected static path")
+                self.reply(404)
+            return
         query = parse_qs(url.query)
         auth = query.pop("apikey", [])
         self.requests.append((url.path, query))
@@ -80,9 +98,9 @@ class Handler(BaseHTTPRequestHandler):
             code = self.mode[3:]
             body = f'<error code="{code}" description="{KEY}"/>'
             self.reply(200, body.encode(), **{"Retry-After": "1"})
-        elif url.path == "/1/api" and method in ("tvsearch", "movie", "search"):
+        elif url.path == "/gateway/1/api" and method in ("tvsearch", "movie", "search"):
             self.search(query)
-        elif url.path == "/1/download":
+        elif url.path == "/gateway/1/download":
             self.download(query["link"][0])
         else:
             self.invalid.append("unexpected URL")
@@ -122,8 +140,15 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(404)
         else:
             locations = {
-                "local": "/1/download?apikey=" + KEY + "&link=opaque",
-                "loop": "/1/download?link=loop",
+                "file": "/files/release.torrent?aPiKey="
+                + KEY
+                + "&token=redacted#extra",
+                "bounce": "/files/return.torrent",
+                "invalid": "/files/invalid.torrent",
+                "other": "/files/release.html",
+                "moved": "/1/download?link=opaque",
+                "local": "/gateway/1/download?apikey=" + KEY + "&link=opaque",
+                "loop": "/gateway/1/download?link=loop",
                 "foreign": "http://127.0.0.1:9797/should-never-be-contacted",
                 "magnet": f"magnet:?xt=urn:btmh:{V2}&tr=http://example.invalid/{KEY}",
                 "bad": "magnet:?xt=invalid",
@@ -264,7 +289,7 @@ def search_cases():
 
 
 def downloads():
-    url = BASE + "/1/download?link="
+    url = BASE + "/gateway/1/download?link="
     local = fetch(url + "local&ApiKey=redacted&token=redacted")
     assert local["contentType"] == "application/x-bittorrent"
     assert base64.b64decode(local["payload"]) == TORRENT
@@ -275,7 +300,13 @@ def downloads():
         response = fetch(uri)
         assert response["contentType"] == "text/uri-list"
         assert base64.b64decode(response["payload"]) == f"magnet:?xt={urn}\r\n".encode()
+    static = fetch(url + "file")
+    assert base64.b64decode(static["payload"]) == TORRENT
     for link, error in (
+        ("bounce", "permission_denied"),
+        ("invalid", "unavailable"),
+        ("other", "permission_denied"),
+        ("moved", "permission_denied"),
         ("foreign", "permission_denied"),
         ("bad", "permission_denied"),
         ("loop", "failed_precondition"),
@@ -285,6 +316,10 @@ def downloads():
     ):
         fetch(url + link, error)
     print("Same-origin redirect, magnet, forbidden origin and payload limits passed")
+
+    print(
+        "Proxy prefix, credential-free files and redirect back to API blocked as expected"
+    )
 
 
 def failures():
@@ -303,11 +338,11 @@ def failures():
         Handler.mode = mode
         before = len(Handler.requests)
         if mode == "xml501":
-            fetch("/1/download?link=opaque", "resource_exhausted")
+            fetch("/gateway/1/download?link=opaque", "resource_exhausted")
         else:
             rpc("SearchByIds", SEARCH, "resource_exhausted")
         rpc("SearchByIds", SEARCH, "resource_exhausted")
-        fetch("/1/download?link=opaque", "resource_exhausted")
+        fetch("/gateway/1/download?link=opaque", "resource_exhausted")
         assert len(Handler.requests) == before + (1 if mode == "xml501" else 2)
         time.sleep(1.1)
     Handler.mode = "ok"
