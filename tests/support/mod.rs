@@ -133,6 +133,21 @@ fn handle_mock_request(addr: &str, req: &RecordedRequest) -> MockResponse {
     let parsed = Url::parse(&format!("http://{addr}{}", req.target)).expect("parse target URL");
     let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
 
+    if parsed.path() == "/download/item-1.torrent" {
+        assert!(params.is_empty());
+        assert!(!req.headers.contains_key("x-api-key"));
+        return MockResponse {
+            status: 200,
+            reason: "OK",
+            content_type: "application/x-bittorrent",
+            extra_headers: vec![(
+                "Content-Disposition".into(),
+                "attachment; filename=\"Example.Anime.01.torrent\"".into(),
+            )],
+            body: b"d8:announce26:http://tracker.example/ann4:infod4:name11:example.mkvee".to_vec(),
+        };
+    }
+
     let key_valid = params.get("apikey").is_some_and(|v| v == TEST_API_KEY)
         || req
             .headers
@@ -147,19 +162,6 @@ fn handle_mock_request(addr: &str, req: &RecordedRequest) -> MockResponse {
             extra_headers: Vec::new(),
             body: br#"<?xml version="1.0" encoding="UTF-8"?><error code="100" description="Incorrect user credentials" />"#
                 .to_vec(),
-        };
-    }
-
-    if parsed.path() == "/download/item-1.torrent" {
-        return MockResponse {
-            status: 200,
-            reason: "OK",
-            content_type: "application/x-bittorrent",
-            extra_headers: vec![(
-                "Content-Disposition".into(),
-                "attachment; filename=\"Example.Anime.01.torrent\"".into(),
-            )],
-            body: b"d8:announce26:http://tracker.example/ann4:infod4:name11:example.mkvee".to_vec(),
         };
     }
 

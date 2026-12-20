@@ -214,7 +214,7 @@ fn parse_item_node(
     ]
     .into_iter()
     .flatten()
-    .find_map(|url| payload_url(base, url).ok())
+    .find_map(|url| payload_url(base, base, url).ok())
     .map(String::from);
     let payload_uri = http_payload_uri.or_else(|| topic.as_ref().map(Topic::uri))?;
     if title.is_empty() && final_info_hash.is_empty() {

@@ -1,4 +1,5 @@
-use crate::{TorznabPlugin, magnet::Topic, request::same_origin};
+use crate::{TorznabPlugin, destination::file_or_proxy, magnet::Topic, request::same_origin};
+use crate::{destination::is_file, request::Access};
 use reqwest::header::{CONTENT_DISPOSITION, LOCATION};
 use suyori_contracts::connectrpc::ConnectError;
 use suyori_contracts::suyori::plugin::v1::{
@@ -8,47 +9,50 @@ use url::Url;
 
 const MAX_REDIRECTS: usize = 3;
 
-fn secret_name(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().replace(['_', '-'], "").as_str(),
-        "apikey"
-            | "passkey"
-            | "token"
-            | "auth"
-            | "key"
-            | "accesstoken"
-            | "authorization"
-            | "password"
-    )
-}
-
-/// Drop credentials before publishing URLs and again on every redirect.
-pub(super) fn payload_url(base: &Url, raw: &str) -> Result<Url, ConnectError> {
+/// Resolve against the last hop, while retaining the original endpoint's
+/// origin and path when deciding whether this request may use its key.
+pub(super) fn payload_url(endpoint: &Url, base: &Url, raw: &str) -> Result<Url, ConnectError> {
     let raw = raw.trim();
     if raw.is_empty() || raw.chars().any(char::is_control) {
         return Err(ConnectError::invalid_argument("invalid payload URI"));
     }
-    let mut url = base
+    let url = base
         .join(raw)
         .map_err(|_| ConnectError::invalid_argument("invalid payload URI"))?;
-    same_origin(base, &url)?;
-    let fields: Vec<_> = url
+    same_origin(endpoint, &url)?;
+    if url.path() != endpoint.path() {
+        return file_or_proxy(endpoint, url);
+    }
+    let mut methods = url
         .query_pairs()
-        .into_owned()
-        .filter(|(name, _)| !secret_name(name))
-        .collect();
-    if fields
-        .iter()
-        .any(|(k, v)| k.eq_ignore_ascii_case("t") && !v.eq_ignore_ascii_case("get"))
+        .filter(|(k, _)| k.eq_ignore_ascii_case("t"));
+    let mut ids = url
+        .query_pairs()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("id"));
+    if !methods
+        .next()
+        .is_some_and(|(_, v)| v.eq_ignore_ascii_case("get"))
+        || methods.next().is_some()
     {
         return Err(ConnectError::permission_denied("invalid download method"));
     }
-    url.set_fragment(None);
-    url.set_query(None);
-    if !fields.is_empty() {
-        url.query_pairs_mut().extend_pairs(fields);
-    }
-    Ok(url)
+    let id = ids
+        .next()
+        .map(|(_, v)| v)
+        .filter(|v| {
+            !v.is_empty()
+                && v.len() <= 256
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        })
+        .filter(|_| ids.next().is_none())
+        .ok_or_else(|| ConnectError::invalid_argument("invalid release ID"))?;
+    let mut target = endpoint.clone();
+    target
+        .query_pairs_mut()
+        .append_pair("t", "get")
+        .append_pair("id", &id);
+    Ok(target)
 }
 
 fn magnet(topic: Topic, limit: usize) -> Result<FetchReleasePayloadResponse, ConnectError> {
@@ -76,9 +80,14 @@ impl TorznabPlugin {
         if let Some(topic) = Topic::from_uri(&req.payload_uri) {
             return magnet(topic, max);
         }
-        let mut current = payload_url(base, &req.payload_uri)?;
+        let mut current = payload_url(base, base, &req.payload_uri)?;
         for hop in 0..=MAX_REDIRECTS {
-            let response = self.get(current.clone()).await?;
+            let access = if is_file(&current) {
+                Access::File
+            } else {
+                Access::Api
+            };
+            let response = self.get(current.clone(), access).await?;
             if response.status().is_redirection() {
                 if hop == MAX_REDIRECTS {
                     break;
@@ -91,7 +100,13 @@ impl TorznabPlugin {
                 if let Some(topic) = Topic::from_uri(location) {
                     return magnet(topic, max);
                 }
-                current = payload_url(&current, location)?;
+                let next = payload_url(base, &current, location)?;
+                if is_file(&current) && !is_file(&next) {
+                    return Err(ConnectError::permission_denied(
+                        "static files cannot return to the indexer API",
+                    ));
+                }
+                current = next;
                 continue;
             }
             let disposition = response
@@ -170,6 +185,7 @@ mod tests {
         let base = Url::parse("https://example.invalid/api").expect("base");
         let url = payload_url(
             &base,
+            &base,
             "?t=get&id=9&APIKEy=first&%61pi_key=second&token=third#extra",
         )
         .expect("link");
@@ -178,8 +194,11 @@ mod tests {
             "https://outside.invalid/download",
             "//user@example.invalid/path",
             "?t=search",
+            "?t=get&id=1&t=delete",
+            "?t=get&id=1&id=2",
+            "?t=get&id=https://example.invalid/path",
         ] {
-            assert!(payload_url(&base, forbidden).is_err());
+            assert!(payload_url(&base, &base, forbidden).is_err());
         }
     }
 }
